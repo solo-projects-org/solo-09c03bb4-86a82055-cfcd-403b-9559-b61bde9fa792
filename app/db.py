@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import engine
-from .models import OrderIn
+from .models import EvidenceIn, OrderIn
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS customers(
@@ -60,6 +60,25 @@ CREATE TABLE IF NOT EXISTS meta(
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS evidence_submissions(
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id   TEXT NOT NULL REFERENCES customers(customer_id),
+    month         TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    submitted_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (customer_id, month, version)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_customer_month
+    ON evidence_submissions(customer_id, month);
+CREATE TABLE IF NOT EXISTS evidence_intervals(
+    submission_id INTEGER NOT NULL REFERENCES evidence_submissions(id),
+    kind          TEXT NOT NULL CHECK (kind IN ('powered', 'outage')),
+    start_minute  INTEGER NOT NULL,
+    end_minute    INTEGER NOT NULL,
+    CHECK (end_minute > start_minute)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_intervals_submission
+    ON evidence_intervals(submission_id);
 """
 
 
@@ -71,6 +90,11 @@ class OrderRejected(Exception):
         self.status_code = status_code
         self.code = code
         self.message = message
+
+
+# Evidence rejections share the envelope of order rejections.
+class EvidenceRejected(OrderRejected):
+    """A monthly evidence filing failed validation (unknown customer, ...)."""
 
 
 def content_hash(order: OrderIn) -> str:
@@ -171,6 +195,131 @@ class Database:
         finally:
             conn.close()
 
+    # ------------------------------------------------- evidence / reconciliation
+    def get_reconciliation(
+        self, customer_id: str, month: str
+    ) -> dict[str, Any]:
+        """Build the review view for one customer/month from committed state.
+
+        A single read-only connection supplies one consistent WAL snapshot:
+        the ticket-derived status and the filed evidence always come from the
+        same committed state, even while writes are in flight elsewhere.
+        Only the *highest* revision of each order is read — the audit history
+        of outage orders is never scanned.
+        """
+        conn = self._connect(readonly=True)
+        try:
+            customer = conn.execute(
+                "SELECT 1 FROM customers WHERE customer_id = ?", (customer_id,)
+            ).fetchone()
+            if customer is None:
+                raise EvidenceRejected(
+                    422,
+                    "unknown_customer",
+                    f"customer {customer_id} is not part of the fixed roster",
+                )
+
+            month_start, month_end = engine.month_bounds(month)
+            feeder_rows = conn.execute(
+                "SELECT feeder_id FROM customer_feeders "
+                "WHERE customer_id = ? ORDER BY position",
+                (customer_id,),
+            ).fetchall()
+            per_feeder = [
+                self._active_intervals(conn, row["feeder_id"]) for row in feeder_rows
+            ]
+            # Roster wiring: the customer loses power only while every feeder
+            # has an effective outage interval at once. Clip to the month.
+            ticket_outages = _clip_to_bounds(
+                engine.customer_outage_intervals(per_feeder),
+                (month_start, month_end),
+            )
+
+            latest = conn.execute(
+                "SELECT id, version, submitted_at FROM evidence_submissions "
+                "WHERE customer_id = ? AND month = ? "
+                "ORDER BY version DESC LIMIT 1",
+                (customer_id, month),
+            ).fetchone()
+
+            powered: list[engine.Interval] = []
+            outages: list[engine.Interval] = []
+            evidence_version: int | None = None
+            evidence_submitted_at: str | None = None
+            if latest is not None:
+                evidence_version = latest["version"]
+                evidence_submitted_at = latest["submitted_at"]
+                ev_rows = conn.execute(
+                    "SELECT kind, start_minute AS s, end_minute AS e "
+                    "FROM evidence_intervals WHERE submission_id = ? "
+                    "ORDER BY start_minute",
+                    (latest["id"],),
+                ).fetchall()
+                for row in ev_rows:
+                    bucket = powered if row["kind"] == "powered" else outages
+                    bucket.append((row["s"], row["e"]))
+
+            buckets = engine.reconcile(ticket_outages, powered, outages)
+            return {
+                "customer_id": customer_id,
+                "month": month,
+                "evidence_version": evidence_version,
+                "evidence_submitted_at": evidence_submitted_at,
+                "ticket_outage_minutes": sum(e - s for s, e in ticket_outages),
+                "measured_powered_minutes": sum(e - s for s, e in powered),
+                "measured_outage_minutes": sum(e - s for s, e in outages),
+                "ticket_outage_measured_supply": [
+                    {"start_minute": s, "end_minute": e, "minutes": e - s,
+                     "judged_outage_by": "ticket"}
+                    for s, e in buckets["ticket_outage_measured_supply"]
+                ],
+                "measured_outage_ticket_supply": [
+                    {"start_minute": s, "end_minute": e, "minutes": e - s,
+                     "judged_outage_by": "measurement"}
+                    for s, e in buckets["measured_outage_ticket_supply"]
+                ],
+                "evidence_gaps": [
+                    {"start_minute": s, "end_minute": e, "minutes": e - s}
+                    for s, e in buckets["evidence_gaps"]
+                ],
+            }
+        finally:
+            conn.close()
+
+    def get_evidence(self, customer_id: str, month: str) -> dict[str, Any] | None:
+        """Return the currently effective evidence filing, if any."""
+        conn = self._connect(readonly=True)
+        try:
+            latest = conn.execute(
+                "SELECT id, version, submitted_at FROM evidence_submissions "
+                "WHERE customer_id = ? AND month = ? "
+                "ORDER BY version DESC LIMIT 1",
+                (customer_id, month),
+            ).fetchone()
+            if latest is None:
+                return None
+            rows = conn.execute(
+                "SELECT kind, start_minute, end_minute FROM evidence_intervals "
+                "WHERE submission_id = ? ORDER BY kind, start_minute",
+                (latest["id"],),
+            ).fetchall()
+            return {
+                "customer_id": customer_id,
+                "month": month,
+                "evidence_version": latest["version"],
+                "submitted_at": latest["submitted_at"],
+                "powered_intervals": [
+                    {"start_minute": r["start_minute"], "end_minute": r["end_minute"]}
+                    for r in rows if r["kind"] == "powered"
+                ],
+                "outage_intervals": [
+                    {"start_minute": r["start_minute"], "end_minute": r["end_minute"]}
+                    for r in rows if r["kind"] == "outage"
+                ],
+            }
+        finally:
+            conn.close()
+
     # ----------------------------------------------------------------- writes
     def submit_order(self, order: OrderIn) -> dict[str, Any]:
         """Accept (or de-duplicate) one order and recompute affected customers.
@@ -259,6 +408,104 @@ class Database:
                     "affected_customers": affected,
                     "reports": reports,
                 }
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    # ----------------------------------------------------- evidence replacement
+    def submit_evidence(self, evidence: EvidenceIn) -> dict[str, Any]:
+        """Replace the whole monthly evidence document for one customer.
+
+        The previous filing stays in effect whenever validation or any write
+        fails: the new submission header, its intervals and the version bump
+        all happen in one ``BEGIN IMMEDIATE`` transaction that rolls back as a
+        unit.  An identical re-filing is reported as ``unchanged`` and stores
+        nothing.  Writers share the order write lock, so evidence replacement
+        and order corrections never interleave.
+        """
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                customer = conn.execute(
+                    "SELECT 1 FROM customers WHERE customer_id = ?",
+                    (evidence.customer_id,),
+                ).fetchone()
+                if customer is None:
+                    raise EvidenceRejected(
+                        422,
+                        "unknown_customer",
+                        f"customer {evidence.customer_id} is not part of the "
+                        "fixed roster",
+                    )
+
+                bounds = engine.month_bounds(evidence.month)
+                powered = evidence.powered_tuples()
+                outages = evidence.outage_tuples()
+                if not engine.intervals_within(powered, bounds) or not engine.intervals_within(
+                    outages, bounds
+                ):
+                    raise EvidenceRejected(
+                        422,
+                        "interval_outside_month",
+                        "every evidence interval must lie inside UTC month "
+                        f"{evidence.month} [{bounds[0]}, {bounds[1]})",
+                    )
+                overlap = _first_overlap(powered, outages)
+                if overlap is not None:
+                    raise EvidenceRejected(
+                        422,
+                        "intervals_overlap",
+                        "powered_intervals and outage_intervals must not overlap; "
+                        f"conflicting intervals {overlap[0]} and {overlap[1]}",
+                    )
+                duplicated = (
+                    _first_internal_overlap("powered_intervals", powered)
+                    or _first_internal_overlap("outage_intervals", outages)
+                )
+                if duplicated is not None:
+                    kind, pair = duplicated
+                    raise EvidenceRejected(
+                        422,
+                        "intervals_overlap",
+                        f"{kind} must not overlap internally; {pair[0]} vs {pair[1]}",
+                    )
+
+                previous = self.get_evidence(evidence.customer_id, evidence.month)
+                if previous is not None and _same_evidence(previous, evidence):
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "unchanged",
+                        "evidence_version": previous["evidence_version"],
+                    }
+
+                version_row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_version "
+                    "FROM evidence_submissions WHERE customer_id = ? AND month = ?",
+                    (evidence.customer_id, evidence.month),
+                ).fetchone()
+                next_version = version_row["max_version"] + 1
+                cur = conn.execute(
+                    "INSERT INTO evidence_submissions(customer_id, month, version) "
+                    "VALUES (?, ?, ?)",
+                    (evidence.customer_id, evidence.month, next_version),
+                )
+                submission_id = cur.lastrowid
+                conn.executemany(
+                    "INSERT INTO evidence_intervals"
+                    "(submission_id, kind, start_minute, end_minute) "
+                    "VALUES (?, ?, ?, ?)",
+                    [
+                        (submission_id, "powered", s, e) for s, e in powered
+                    ]
+                    + [
+                        (submission_id, "outage", s, e) for s, e in outages
+                    ],
+                )
+                conn.execute("COMMIT")
+                return {"status": "accepted", "evidence_version": next_version}
             except Exception:
                 conn.rollback()
                 raise
@@ -363,3 +610,53 @@ class Database:
             customer_ids,
         )
         return [dict(row) for row in rows]
+
+
+def _clip_to_bounds(
+    intervals: list[engine.Interval], bounds: engine.Interval
+) -> list[engine.Interval]:
+    """Clip merged intervals to ``[bound_start, bound_end)``."""
+    bound_start, bound_end = bounds
+    clipped: list[engine.Interval] = []
+    for start, end in engine.merge_intervals(intervals):
+        s, e = max(start, bound_start), min(end, bound_end)
+        if e > s:
+            clipped.append((s, e))
+    return clipped
+
+
+def _same_evidence(previous: dict[str, Any], evidence) -> bool:
+    """Compare a stored filing with a new one on interval content only."""
+    stored_powered = sorted(
+        (row["start_minute"], row["end_minute"])
+        for row in previous["powered_intervals"]
+    )
+    stored_outages = sorted(
+        (row["start_minute"], row["end_minute"])
+        for row in previous["outage_intervals"]
+    )
+    new_powered = sorted(evidence.powered_tuples())
+    new_outages = sorted(evidence.outage_tuples())
+    return stored_powered == new_powered and stored_outages == new_outages
+
+
+def _first_overlap(
+    left: list[engine.Interval], right: list[engine.Interval]
+) -> tuple[engine.Interval, engine.Interval] | None:
+    """First pair of half-open intervals sharing at least one minute."""
+    for a in left:
+        for b in right:
+            if a[0] < b[1] and b[0] < a[1]:
+                return a, b
+    return None
+
+
+def _first_internal_overlap(
+    kind: str, intervals: list[engine.Interval]
+) -> tuple[str, tuple[engine.Interval, engine.Interval]] | None:
+    """First overlapping pair inside one (sorted) interval list."""
+    ordered = sorted(intervals)
+    for first, second in zip(ordered, ordered[1:]):
+        if second[0] < first[1]:
+            return (kind, (first, second))
+    return None

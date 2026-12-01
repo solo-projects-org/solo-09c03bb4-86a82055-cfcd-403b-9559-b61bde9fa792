@@ -8,6 +8,11 @@ Runs the headline scenarios against a running service:
           every accepted change is reflected in the monthly report
   Part 3  revision control: duplicate accepted once, same-revision variant and
           older revision rejected, revocation restores supply
+  Part 4  field evidence replacement and reconciliation: contradictions are
+          listed with the side that judges outage, unevidenced ticket outages
+          become evidence gaps; a failed/identical filing keeps the old one
+  Part 5  headline review scenario: an order amendment keeps the monthly
+          totals identical while the reconciliation result moves
 
 Usage:  python demo/run_demo.py [BASE_URL]   (default http://127.0.0.1:8000)
 The script uses only the Python standard library.
@@ -55,6 +60,49 @@ def get_reports(customer_id: str, month: str) -> dict:
     with urllib.request.urlopen(url, timeout=10) as resp:
         rows = json.loads(resp.read())
     return rows[0] if rows else {"outage_minutes": 0, "outage_count": 0}
+
+
+def post_evidence(**payload) -> tuple[int, dict]:
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{BASE_URL}/evidence",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def get_reconciliation(customer_id: str, month: str) -> dict:
+    url = f"{BASE_URL}/reconciliation?customer_id={customer_id}&month={month}"
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def show_reconciliation(body: dict) -> None:
+    print(f"  evidence version: {body['evidence_version']}")
+    print(f"  ticket outage {body['ticket_outage_minutes']} min | "
+          f"measured powered {body['measured_powered_minutes']} min | "
+          f"measured outage {body['measured_outage_minutes']} min")
+    for row in body["ticket_outage_measured_supply"]:
+        print(f"  [contradiction] [{row['start_minute']}, {row['end_minute']}) "
+              f"{row['minutes']} min -> judged outage by: {row['judged_outage_by']} "
+              "(ticket says outage, meter says powered)")
+    for row in body["measured_outage_ticket_supply"]:
+        print(f"  [contradiction] [{row['start_minute']}, {row['end_minute']}) "
+              f"{row['minutes']} min -> judged outage by: {row['judged_outage_by']} "
+              "(meter says outage, ticket says powered)")
+    for row in body["evidence_gaps"]:
+        print(f"  [evidence gap]  [{row['start_minute']}, {row['end_minute']}) "
+              f"{row['minutes']} min -> ticket outage without field evidence")
+    if not (body["ticket_outage_measured_supply"]
+            or body["measured_outage_ticket_supply"]
+            or body["evidence_gaps"]):
+        print("  no contradictions and no evidence gaps")
 
 
 def show(label: str, customer_id: str, month: str) -> None:
@@ -170,8 +218,108 @@ def main() -> None:
     print(f"  revoke at new revision 2: HTTP {status} status={body['status']}")
     show("July supply restored after revocation", "C1003", "2026-07")
 
+    # ------------------------------------------------------------- Part 4
+    banner("PART 4 - Field evidence replacement and reconciliation on C1003 (F3)")
+    s = minute(2026, 10, 10, 8)
+    e = minute(2026, 10, 10, 9)
+    print("File an F3 outage order for 08:00-09:00 (60 minutes).")
+    status, body = post_order(
+        feeder_id="F3", order_no="DEMO-EVID-F3", revision=1, action="active",
+        start_minute=s, end_minute=e,
+    )
+    print(f"  POST order: HTTP {status}")
+    show("C1003 monthly total before evidence", "C1003", "2026-10")
+
+    print("\nFirst evidence filing (whole-document replace):")
+    print("  measured powered 08:10-08:20 (contradicts the ticket)")
+    print("  measured outage  08:30-08:40 (agrees); other minutes unevidenced")
+    status, body = post_evidence(
+        customer_id="C1003", month="2026-10",
+        powered_intervals=[{"start_minute": s + 10, "end_minute": s + 20}],
+        outage_intervals=[{"start_minute": s + 30, "end_minute": s + 40}],
+    )
+    print(f"  POST /evidence: HTTP {status} status={body['status']} version={body['evidence_version']}")
+    show_reconciliation(get_reconciliation("C1003", "2026-10"))
+
+    print("\nRe-file the identical document -> unchanged, no new version stored:")
+    status, body = post_evidence(
+        customer_id="C1003", month="2026-10",
+        powered_intervals=[{"start_minute": s + 10, "end_minute": s + 20}],
+        outage_intervals=[{"start_minute": s + 30, "end_minute": s + 40}],
+    )
+    print(f"  HTTP {status} status={body['status']} version={body['evidence_version']}")
+
+    print("\nReject overlapping powered/outage evidence (422, old filing stays):")
+    status, body = post_evidence(
+        customer_id="C1003", month="2026-10",
+        powered_intervals=[{"start_minute": s, "end_minute": s + 15}],
+        outage_intervals=[{"start_minute": s + 10, "end_minute": s + 25}],
+    )
+    if "error" in body:
+        print(f"  HTTP {status} error={body['error']['code']}: {body['error']['message']}")
+    else:
+        print(f"  HTTP {status} validation error: {body['detail'][0]['msg']}")
+    print("  Reconciliation still reads the previously committed version 1:")
+    show_reconciliation(get_reconciliation("C1003", "2026-10"))
+
+    print("\nReplace the whole document: full verified outage for the hour.")
+    status, body = post_evidence(
+        customer_id="C1003", month="2026-10",
+        powered_intervals=[],
+        outage_intervals=[{"start_minute": s, "end_minute": e}],
+    )
+    print(f"  HTTP {status} status={body['status']} version={body['evidence_version']}")
+    show_reconciliation(get_reconciliation("C1003", "2026-10"))
+
+    # ------------------------------------------------------------- Part 5
+    banner("PART 5 - Same monthly totals after an amendment, different review result")
+    base = minute(2027, 5, 15, 12)
+    slot_a = (base, base + 30)          # 12:00-12:30
+    slot_b = (base + 60, base + 90)     # 13:00-13:30
+    print("C1001 has two feeders F1 & F2; customer loses power only when BOTH are down.")
+    print("F1 order covers slot A; F2 order covers both slots (one continuous interval).")
+    status, _ = post_order(
+        feeder_id="F1", order_no="DEMO-MOVE-F1", revision=1, action="active",
+        start_minute=slot_a[0], end_minute=slot_a[1],
+    )
+    print(f"  F1 rev1 (slot A): HTTP {status}")
+    status, _ = post_order(
+        feeder_id="F2", order_no="DEMO-MOVE-F2", revision=1, action="active",
+        start_minute=slot_a[0], end_minute=slot_b[1],
+    )
+    print(f"  F2 rev1 (slots A+B): HTTP {status}")
+    show("F1 ∩ F2 = slot A only", "C1001", "2027-05")
+
+    print("\nEvidence: verified POWER during slot A, nothing filed for slot B.")
+    status, body = post_evidence(
+        customer_id="C1001", month="2027-05",
+        powered_intervals=[{"start_minute": slot_a[0], "end_minute": slot_a[1]}],
+        outage_intervals=[],
+    )
+    print(f"  HTTP {status} version={body['evidence_version']}")
+    print("Reconciliation BEFORE the amendment:")
+    before = get_reconciliation("C1001", "2027-05")
+    show_reconciliation(before)
+
+    print("\nAmend F1 (rev 2): move its 30-minute window from slot A to slot B.")
+    status, _ = post_order(
+        feeder_id="F1", order_no="DEMO-MOVE-F1", revision=2, action="active",
+        start_minute=slot_b[0], end_minute=slot_b[1],
+    )
+    print(f"  F1 rev2 (slot B): HTTP {status}")
+    show("monthly total unchanged: still 30 min / 1 outage", "C1001", "2027-05")
+    print("Reconciliation AFTER the amendment (same totals, different result):")
+    after = get_reconciliation("C1001", "2027-05")
+    show_reconciliation(after)
+    assert before != after, "reconciliation result was expected to change"
+    print("\nThe monthly report says 30 minutes in both cases, but the review")
+    print("worklist changes: the contradiction disappears from slot A and a new")
+    print("evidence gap appears on slot B.")
+
     banner("DEMO COMPLETE")
     print("Inspect the audit trail:  GET " + BASE_URL + "/orders")
+    print("Inspect current evidence: GET " + BASE_URL
+          + "/evidence?customer_id=C1001&month=2027-05")
 
 
 if __name__ == "__main__":

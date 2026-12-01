@@ -124,6 +124,96 @@ def monthly_report(
     return rows
 
 
+def month_bounds(month: str) -> Interval:
+    """Return ``[first_minute, first_minute_of_next_month)`` for ``"YYYY-MM"``."""
+    year_str, month_str = month.split("-")
+    year, month_num = int(year_str), int(month_str)
+    start = _epoch_minute(year, month_num, 1)
+    if month_num == 12:
+        end = _epoch_minute(year + 1, 1, 1)
+    else:
+        end = _epoch_minute(year, month_num + 1, 1)
+    return start, end
+
+
+def intervals_within(intervals: Iterable[Interval], bounds: Interval) -> bool:
+    """True when every (positive-length) interval lies fully inside ``bounds``."""
+    bound_start, bound_end = bounds
+    return all(bound_start <= s < e <= bound_end for s, e in intervals)
+
+
+def reconcile(
+    ticket_outages: Iterable[Interval],
+    measured_powered: Iterable[Interval],
+    measured_outages: Iterable[Interval],
+) -> dict[str, list[Interval]]:
+    """Reconcile field-measured evidence against the ticket-derived status.
+
+    ``ticket_outages`` are the minutes the *orders* say the customer is
+    de-energized (already derived through the roster wiring: every feeder
+    covered at once).  The two measured lists are the verified powered and
+    outage intervals submitted by the review engineer.
+
+    Result buckets:
+
+    * ``ticket_outage_measured_supply`` — ticket says outage, the meter says
+      powered; each row carries ``judged_outage_by = "ticket"``.
+    * ``measured_outage_ticket_supply`` — the meter says outage, the current
+      orders keep the customer powered; each row carries
+      ``judged_outage_by = "measurement"``.
+    * ``evidence_gaps`` — ticket outage minutes with no field evidence at all.
+
+    The two disagreement buckets are disjoint; evidence gaps only cover
+    ticket-outage minutes lying outside every measured interval.
+    """
+    ticket = merge_intervals(ticket_outages)
+    powered = merge_intervals(measured_powered)
+    outages = merge_intervals(measured_outages)
+    measured_union = merge_intervals([*powered, *outages])
+
+    # Conflict one: orders say outage but field evidence says powered.
+    ticket_says_outage_meter_says_power = intersect_interval_lists([ticket, powered])
+    # Conflict two: evidence says outage while the effective orders keep every
+    # customer feeder energized. Restricted to minutes with evidence.
+    meter_says_outage_ticket_says_power = intersect_interval_lists(
+        [outages, _invert(ticket, measured_union)]
+    )
+    # Evidence gap: ticket-outage minutes for which no evidence was filed.
+    gaps = _subtract(ticket, measured_union)
+
+    return {
+        "ticket_outage_measured_supply": ticket_says_outage_meter_says_power,
+        "measured_outage_ticket_supply": meter_says_outage_ticket_says_power,
+        "evidence_gaps": gaps,
+    }
+
+
+def _invert(intervals: Iterable[Interval], universe: Iterable[Interval]) -> list[Interval]:
+    """Minutes of ``universe`` not covered by ``intervals`` (both merged first)."""
+    covered = merge_intervals(intervals)
+    result: list[Interval] = []
+    for uni_start, uni_end in merge_intervals(universe):
+        cursor = uni_start
+        for start, end in covered:
+            if end <= cursor:
+                continue
+            if start >= uni_end:
+                break
+            if start > cursor:
+                result.append((cursor, min(start, uni_end)))
+            cursor = max(cursor, end)
+            if cursor >= uni_end:
+                break
+        if cursor < uni_end:
+            result.append((cursor, uni_end))
+    return merge_intervals(result)
+
+
+def _subtract(base: Iterable[Interval], covered: Iterable[Interval]) -> list[Interval]:
+    """Portions of merged ``base`` not covered by merged ``covered``."""
+    return _invert(covered, base)
+
+
 def _epoch_minute(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> int:
     """UTC epoch minute of a calendar date (days before 1970 supported)."""
     days = _days_from_civil(year, month, day)

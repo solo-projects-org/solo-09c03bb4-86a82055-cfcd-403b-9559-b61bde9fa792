@@ -9,7 +9,14 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from .db import Database, OrderRejected
-from .models import MonthlyReportRow, OrderIn, SubmitResult
+from .models import (
+    EvidenceIn,
+    EvidenceSubmitResult,
+    MonthlyReportRow,
+    OrderIn,
+    ReconciliationResult,
+    SubmitResult,
+)
 from .seed import ROSTER
 
 DB_PATH = os.environ.get("OUTAGE_DB_PATH", "/data/outage.db")
@@ -88,3 +95,63 @@ def get_reports(
 def list_orders(request: Request) -> dict[str, list[dict]]:
     """Audit trail of every accepted order revision (revocations included)."""
     return {"orders": request.app.state.db.list_orders()}
+
+
+@app.post("/evidence", response_model=EvidenceSubmitResult, status_code=201)
+def submit_evidence(evidence: EvidenceIn, request: Request) -> EvidenceSubmitResult:
+    """Replace the whole monthly verified supply/outage evidence for a customer.
+
+    Validation or write failure rolls the whole filing back, so the previous
+    submission stays in effect. An identical re-filing returns
+    ``status=unchanged`` without storing a new version.
+    """
+    result = request.app.state.db.submit_evidence(evidence)
+    return EvidenceSubmitResult(
+        status=result["status"],
+        customer_id=evidence.customer_id,
+        month=evidence.month,
+        evidence_version=result["evidence_version"],
+        powered_intervals=evidence.powered_intervals,
+        outage_intervals=evidence.outage_intervals,
+    )
+
+
+@app.get("/reconciliation", response_model=ReconciliationResult)
+def get_reconciliation(
+    request: Request,
+    customer_id: str = Query(min_length=1, description="Customer to review"),
+    month: str = Query(
+        pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+        description="UTC month to review, YYYY-MM",
+    ),
+) -> ReconciliationResult:
+    """Review view for one customer/month from a single committed snapshot.
+
+    The ticket side is derived from the *currently effective* outage orders
+    (highest revision per order; revisions are never scanned historically),
+    applying the roster wiring rule. Field evidence comes from the latest
+    whole-month evidence filing.
+    """
+    row = request.app.state.db.get_reconciliation(customer_id=customer_id, month=month)
+    return ReconciliationResult(**row)
+
+
+@app.get("/evidence")
+def get_evidence(
+    request: Request,
+    customer_id: str = Query(min_length=1),
+    month: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+) -> dict:
+    """The currently effective evidence filing for one customer/month."""
+    row = request.app.state.db.get_evidence(customer_id=customer_id, month=month)
+    if row is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "code": "no_evidence",
+                    "message": f"no evidence filed for {customer_id} in {month}",
+                }
+            },
+        )
+    return row
